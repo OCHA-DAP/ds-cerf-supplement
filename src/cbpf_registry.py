@@ -23,7 +23,7 @@ YEARS = list(range(2014, date.today().year + 1))
 # call per distinct PFAbbrv (34); otherwise one call returns the whole portfolio.
 ENTITY_SETS = [
     TableSpec("mst_pooled_fund", "es", "MstPooledFund", key=("PFId",), group="fund",
-              desc="Fund registry (46: country funds + regional RhPF envelopes and their children via ParentPFId). PFAbbrv is the request code, shared by regional children."),
+              desc="Fund registry (country funds + regional RhPF envelopes and their children via ParentPFId). PFAbbrv is the request code, shared by regional children."),
     TableSpec("poolfund", "es", "Poolfund", key=("Id",), group="fund",
               joins=[("Id", "mst_pooled_fund.PFId")],
               desc="Fund lookup: id, name, code, lat/long, ISO2, parent."),
@@ -47,10 +47,10 @@ ENTITY_SETS = [
               desc="Approved projects EXPLODED per cluster × admin location (64 cols: org, budget, dates, status, M/W/B/G, cluster %, location budgets, ##-delimited sub-IPs). aa.cbpf_project* is the normalized form."),
     TableSpec("project_summary_v2", "es", "ProjectSummaryV2", key=("PrjCode",), group="project",
               joins=[("PrjCode", "pf_proj_summary_v4.ChfProjectCode"), ("PFId", "mst_pooled_fund.PFId")],
-              desc="One row per project (16.3k), abbreviated column names; carries direct/support cost split (BgdDC/BdgSC), OPS code, emergency, gender marker."),
+              desc="One row per project, abbreviated column names; carries direct/support cost split (BgdDC/BdgSC), OPS code, emergency, gender marker."),
     TableSpec("project_summary_agg_v2", "es", "ProjectSummaryAggV2", group="project",
               joins=[("PrjCode", "project_summary_v2.PrjCode")],
-              desc="Project × admin-location rows (80k) with ##-aggregated cluster/beneficiary/budget cells per admin level 1–6."),
+              desc="Project × admin-location rows with ##-aggregated cluster/beneficiary/budget cells per admin level 1–6."),
     TableSpec("project_summary_beneficiary_detail", "es", "ProjectSummaryBeneficiaryDetail", key=("ChfProjectCode",), group="people",
               joins=[("ChfProjectCode", "pf_proj_summary_v4.ChfProjectCode"), ("OrganizationId", "pf_org_summary.OrganizationId")],
               desc="Per project: planned vs actual M/W/B/G/total (cumulative, not deduplicated)."),
@@ -82,7 +82,7 @@ ENTITY_SETS = [
               joins=[("PooledFundId", "mst_pooled_fund.PFId")],
               desc="Fund × year × gender-and-age-marker code: project count, beneficiaries, budget."),
     TableSpec("gender_marker", "es", "GenderMarker", group="master", desc="GAM code list."),
-    TableSpec("mst_clusters", "es", "MstClusters", key=("ClustId",), group="master", desc="Global cluster list (17)."),
+    TableSpec("mst_clusters", "es", "MstClusters", key=("ClustId",), group="master", desc="Global cluster list."),
     TableSpec("mst_org_type", "es", "MstOrgType", key=("OrgTypeId",), group="master", desc="Organisation types (UN / INGO / NNGO / RC)."),
     TableSpec("mst_allocation_source", "es", "MstAllocationSource", key=("AllSrcId",), group="master", desc="Allocation sources (Standard / Reserve)."),
     TableSpec("sub_ip_type", "es", "SubIPType", key=("Id",), group="master", desc="Sub-implementing-partner type codes."),
@@ -126,7 +126,7 @@ STORED_QUERIES = [
               desc="Project × global indicator × cluster: targeted and achieved M/W/B/G/total (OneGMS-era projects, 2023+)."),
     TableSpec("glb_indic_mst", "sp", "GLB_INDIC_MST", params={"GlobalIndicatorType": None}, key=("Id",), group="master",
               joins=[("CommClstrId", "comm_clst_mst.Id")],
-              desc="Global cluster indicator master (675): code, unit (Percentage = average, else sum), core flag, cluster."),
+              desc="Global cluster indicator master: code, unit (Percentage = average, else sum), core flag, cluster."),
     TableSpec("comm_clst_mst", "sp", "COMM_CLST_MST", key=("Id",), group="master", desc="Common (global) cluster master."),
     TableSpec("cluster_list", "sp", "CLUSTER_LIST", key=("PooledFundId", "ClusterId"), group="master",
               joins=[("PooledFundId", "mst_pooled_fund.PFId"), ("CommonClusterId", "comm_clst_mst.Id")],
@@ -152,7 +152,7 @@ STORED_QUERIES = [
     TableSpec("pf_marker_cva", "sp", "PF_MARKER_CVA", params={"FundTypeId": None}, key=("Id",), group="master", desc="CVA marker codes (both fund types)."),
     TableSpec("all_poolfund", "sp", "ALL_POOLFUND", params=_ALL, key=("PFId",), group="fund",
               joins=[("PFId", "mst_pooled_fund.PFId")],
-              desc="Fund master with FundStatus (Active/Closed) — the one field MstPooledFund lacks. 309 rows: every fund OneGMS knows (CERF-side and closed ones included), not just the 46 public CBPF ones."),
+              desc="Fund master with FundStatus (Active/Closed) — the one field MstPooledFund lacks. Every fund OneGMS knows (CERF-side and closed ones included), not just the public CBPF ones."),
     TableSpec("allocation_v2", "sp", "ALLOCATION_V2",
               params=_ALL | {"AllocationYear": None, "FundTypeId": 1, "ShowNSFT": None},
               key=("PooledFundId", "AllocationTypeId"), group="allocation",
@@ -195,10 +195,10 @@ VO1_SETS = [
               desc="One row per approved project, vo1 shape (52 cols): org name/type ON the row, allocation year, direct/support cost split, planned AND actual dates, partner code, and — with ShowFullProjectInfo=1 — the proposal narrative fields (summary, context, justification, activities, M&E, cross-cutting…). Nothing else public has these."),
     TableSpec("cluster_v1", "es", "Cluster", version="vo1", group="project",
               joins=[("ChfProjectCode", "pf_proj_summary_v4.ChfProjectCode"), ("PooledFundId", "mst_pooled_fund.PFId")],
-              desc="Project × cluster × sub-cluster with % and cluster budget (24.7k rows) — the cluster budget split the vo3 feeds only carry ##-aggregated."),
+              desc="Project × cluster × sub-cluster with % and cluster budget — the cluster budget split the vo3 feeds only carry ##-aggregated."),
     TableSpec("pipeline_project_summary_v1", "es", "PipelineProjectSummary", version="vo1", key=("ChfProjectCode",), group="project",
               joins=[("PooledFundId", "mst_pooled_fund.PFId")],
-              desc="In-approval projects, vo1 shape (699 vs vo3's 531 — different snapshot rules); direct/support costs, planned dates."),
+              desc="In-approval projects, vo1 shape (more rows than vo3's PipelineProjectSummary — different snapshot rules); direct/support costs, planned dates."),
     TableSpec("pipeline_project_cluster_v1", "es", "PipelineProjectCluster", version="vo1", group="project",
               joins=[("ChfProjectCode", "pipeline_project_summary_v1.ChfProjectCode")],
               desc="Cluster split of in-approval projects."),
@@ -213,20 +213,29 @@ VO1_SETS = [
               desc="Per narrative report × beneficiary type: planned vs actual M/W/B/G/total."),
     TableSpec("logical_framework_indicator_v1", "es", "LogicalFrameworkIndicator", version="vo1", fanout=FANOUT_FUND, group="reporting",
               joins=[("CHFProjectCode", "pf_proj_summary_v4.ChfProjectCode")],
-              desc="Project logframe indicators (outcome/output code, indicator text, unit, M/W/B/G targets) — ~17k rows for Sudan alone."),
+              desc="Project logframe indicators (outcome/output code, indicator text, unit, M/W/B/G targets)."),
     TableSpec("contribution_v1", "es", "Contribution", version="vo1", group="finance",
               joins=[("PooledFundId", "mst_pooled_fund.PFId")],
-              desc="Contribution-level donor records (4.5k): pledge/paid dates and amounts, local currency, transfer flag — finer than vo3 ContributionTotal."),
+              desc="Contribution-level donor records: pledge/paid dates and amounts, local currency, transfer flag — finer than vo3 ContributionTotal."),
 ]
 
 # --------------------------------------------------------------------------- BDT
+def _gt_template_404(fund, year, extra, err) -> bool:
+    """The three GT_* global-scenario templates (GT_ALL, GT_NON_US, GT_US) answer 404
+    on /beneficiary/ and /beneficiaryByDisabilities/ every day (checked 2026-11-27):
+    their figures are the scenario tables bdt_reach_by_allocation[_us]. Any other
+    failed template call fails the table."""
+    return bool(extra) and str(extra.get("template_name", "")).startswith("GT_") \
+        and getattr(err, "status", None) == 404
+
+
 # Beneficiary Data Tool (deduplicated people) — src/bdt_api.py. BDT rows join to
 # allocations (AllocationTypeId) and templates, never to projects. `year` here is
 # the implementation year; empty years just return no rows.
 _BDT_YEARS = list(range(2019, date.today().year + 1))
 BDT = [
     TableSpec("bdt_template", "bdt", "templates", key=("TemplateName",), group="bdt",
-              desc="Template registry (51): which allocations (AllocationTypeIds) and groups each deduplication template covers — the only bridge from allocation to a BDT figure."),
+              desc="Template registry: which allocations (AllocationTypeIds) and groups each deduplication template covers — the only bridge from allocation to a BDT figure."),
     TableSpec("bdt_reach_by_allocation", "bdt", "beneficiary", fanout=FANOUT_YEAR, year_param="year", years=_BDT_YEARS,
               params={"only_allocation": 1, "allocation_category": "ALL", "process_status": "all", "isByLocation": "false"},
               group="bdt", joins=[("AllocationTypeId", "allocation_types.AllocationTypeId"), ("PFId", "mst_pooled_fund.PFId")],
@@ -245,16 +254,19 @@ BDT = [
               desc="Fund-level deduplicated people with disabilities per year (blank = not yet reported, not zero)."),
     TableSpec("bdt_reach_by_template", "bdt", "beneficiary",
               param_fanout=("template_name", lambda: __import__("src.bdt_api", fromlist=["template_names"]).template_names()),
+              allowed_miss=_gt_template_404,
               params={"process_status": "all", "isByLocation": "false"}, group="bdt",
               joins=[("TemplateName", "bdt_template.TemplateName")],
               desc="Each stored template's deduplicated figure (incl. the 2026 US tranche templates). Groups are separate queries, not sums — never add templates."),
     TableSpec("bdt_reach_by_template_location", "bdt", "beneficiary",
               param_fanout=("template_name", lambda: __import__("src.bdt_api", fromlist=["template_names"]).template_names()),
+              allowed_miss=_gt_template_404,
               params={"process_status": "all", "isByLocation": "true"}, group="bdt",
               joins=[("TemplateName", "bdt_template.TemplateName")],
               desc="Each template's deduplicated figure per admin location (LocPath / AdminName). Rows within one template are additive; across templates they are not."),
     TableSpec("bdt_disability_by_template", "bdt", "beneficiaryByDisabilities",
               param_fanout=("template_name", lambda: __import__("src.bdt_api", fromlist=["template_names"]).template_names()),
+              allowed_miss=_gt_template_404,
               params={"process_status": "all", "isByLocation": "false"}, group="bdt",
               joins=[("TemplateName", "bdt_template.TemplateName")],
               desc="Each template's deduplicated people with disabilities (blank = not yet reported)."),

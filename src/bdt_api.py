@@ -24,12 +24,33 @@ from __future__ import annotations
 import csv
 import io
 import json
+import time
 
 import requests
 
 BASE = "https://pfbi-eastus2-api-site.azurewebsites.net/bdt2/api/public/v1"
 _TIMEOUT = 180
+_ATTEMPTS = 3
+_BACKOFF = 20  # s, doubled each attempt
 _session = requests.Session()
+
+
+def _get(url: str, params: dict) -> requests.Response:
+    """GET with retries on 5xx, timeouts and dropped connections; a 4xx is raised
+    at once (the GT_* templates 404 every day, and retrying them only costs time)."""
+    for attempt in range(1, _ATTEMPTS + 1):
+        try:
+            resp = _session.get(url, params=params, timeout=_TIMEOUT)
+            resp.raise_for_status()
+            return resp
+        except requests.RequestException as e:
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            if (status is not None and status < 500) or attempt == _ATTEMPTS:
+                raise
+            wait = _BACKOFF * 2 ** (attempt - 1)
+            print(f"  BDT attempt {attempt}/{_ATTEMPTS} failed ({type(e).__name__}: {str(e)[:120]}) — retry in {wait}s")
+            time.sleep(wait)
+    raise AssertionError("unreachable")
 
 
 def get(route: str, **params) -> list[dict]:
@@ -37,12 +58,11 @@ def get(route: str, **params) -> list[dict]:
     q = {k: v for k, v in params.items() if v is not None}
     is_json = route.strip("/") == "templates"
     q["$format"] = "json" if is_json else "csv"
-    resp = _session.get(f"{BASE}/{route.strip('/')}/", params=q, timeout=_TIMEOUT)
-    resp.raise_for_status()
+    resp = _get(f"{BASE}/{route.strip('/')}/", q)
     if is_json:
         data = resp.json()
         rows = data.get("data", data) if isinstance(data, dict) else data
-        # list-valued cells → JSON strings; the loader types them as JSON
+        # list-valued cells → JSON strings, stored as text (views parse them with ::json)
         return [{k: (v if not isinstance(v, (list, dict)) else json.dumps(v)) for k, v in r.items()}
                 for r in rows]
     text = resp.text

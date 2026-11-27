@@ -11,7 +11,7 @@ A daily pipeline (no interactive app), chained so each stage runs after the last
 2. **Match storms** (task `match_storms`) — runs after the mirror. Stage 1 backfills SIDs that resolve unambiguously from the allocation title and opens a GitHub issue (tagging the maintainer) for the rest; stage 2 (Claude) researches the remainder and applies validated, high-confidence matches.
 3. **Match droughts** (task `match_droughts`) — runs after the storm matcher (matchers serialize — they share `aa.cerf_supplement` writes). Claude reads each undated drought allocation's OneGMS narratives (+ web search) to date the **rainfall deficit** — often up to a year before the allocation — and the apply step writes only validated, confidence ≥ 0.8 periods; the rest get a `cerf-drought` issue to confirm.
 4. **Deploy site** (task `publish_site` → [workflow](.github/workflows/deploy-site.yml)) — runs after matching. The site's data is regenerated from the DB, parked on the dev blob and deployed to Pages by GitHub Actions: a **landing page** at the root (team landing-page convention, HDX v2 styling) with each product under its own path — the Storms / Droughts review page at **https://ocha-dap.github.io/ds-cerf-supplement/review/** and the CBPF mirror ERD at **https://ocha-dap.github.io/ds-cerf-supplement/mirror/**.
-5. **Refresh the other mirrors** (task `refresh_mirrors`) — runs last, whatever happened before it: the CBPF, donor-contribution and CERF project mirrors. Nothing above reads them, so a flaky feed here fails the job without holding up the matchers or the site.
+5. **Refresh the other mirrors** (task `refresh_mirrors`) — runs after the site, whatever happened before it: the CBPF, donor-contribution and CERF project mirrors. Nothing above reads them, so a flaky feed here fails the job without holding up the matchers or the site.
 6. **Refresh the complete raw CBPF mirror** (task `refresh_cbpf_full`) — the job's last task, also whatever happened before it: every public CBPF API surface into schema `cbpf` (one to three hours), then the mirror ERD is regenerated and the site redeployed.
 
 Annotations live in the **dev DB** (schema `aa`), next to the `aa.cerf_allocation`
@@ -71,12 +71,20 @@ This repo is the home of **all** OneGMS mirrors, CBPF included. Two layers:
   `_cluster` + `_subip` (`scripts/refresh_cbpf_projects.py`).
 - **Complete raw mirror of the public CBPF API** (schema `cbpf`, 74 tables + 3 views,
   `scripts/refresh_cbpf_full.py`, the job's last task `refresh_cbpf_full`): one table per
-  public surface of `cbpfapi.unocha.org` — the 28 vo3 and 9 surviving vo1 OData
-  entity sets, the 33 public `GlobalGenericDataExtract` stored queries — plus the
-  public Beneficiary Data Tool (deduplicated people: per fund, allocation — global and US scenario — and template, with and without admin locations; group cuts are views). Columns keep the API's names
+  public surface of `cbpfapi.unocha.org` — 27 vo3 and the 9 surviving vo1 OData
+  entity sets, 28 public `GlobalGenericDataExtract` stored queries — plus 10 tables
+  from the public Beneficiary Data Tool (deduplicated people: per fund, allocation — global and US scenario — and template, with and without admin locations; group cuts are views). Columns keep the API's names
   (snake_cased) and are typed from `$metadata` or by inference; each table is
-  full-replaced daily and carries `fetched_at`; `cbpf.mirror_run` logs every load
-  (rows, requests, seconds, key uniqueness) — the hook for monthly snapshots later.
+  full-replaced daily and carries `fetched_at`; `cbpf.mirror_run` logs every attempt
+  (rows, requests, seconds, key uniqueness; a failed one with `n_rows` NULL and the
+  reason) — the hook for monthly snapshots later. **A table is never replaced by an
+  incomplete answer:** if any of its calls fails after retries (the only allowed miss
+  is the three `GT_*` BDT templates, which 404 every day), or it comes back with more
+  than 25 % fewer rows than its last load, it keeps its stored rows and the task
+  fails. If a drop is real, load it by hand with
+  `python scripts/refresh_cbpf_full.py --only <table> --allow-shrink <table>`. A column
+  whose values stop fitting its type is widened (bigint → numeric, otherwise → text),
+  never narrowed or rounded.
   The registry (`src/cbpf_registry.py`) is the single place that says what is
   mirrored, how it is fetched, and what joins to what; its tail lists what was
   probed and left out (secured stored queries, superseded versions, dead vo1 sets).
@@ -167,7 +175,7 @@ refresh         refresh_mirror
 `scripts/refresh_mirror.py` upserts the full CERF feed into `aa.cerf_allocation`
 (see [the mirror](#the-aacerf_allocation-mirror) above) — the only mirror the
 matchers wait for. Preview locally with `python scripts/refresh_mirror.py --dry-run`.
-The CBPF, donor-contribution and CERF project mirrors run in the last task,
+The CBPF, donor-contribution and CERF project mirrors run after the site, in
 `refresh_mirrors` (`run_if: ALL_DONE`, so it runs even when a matcher failed);
 the project feed goes last because it is the flakiest (it gets 5 attempts with
 5-minute waits, `src/cerf_api.py`).

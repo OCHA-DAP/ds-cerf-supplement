@@ -44,7 +44,7 @@
            database: the raw mirror (one table per API surface — OData entity sets, stored
            queries, the Beneficiary Data Tool) and the normalized AA-facing tables, with
            join edges, live row counts, column lists and last refresh.</p>
-        <span class="foot"><em>/mirror/</em><span>Schema cbpf + aa.cbpf_*</span></span>
+        <span class="foot"><em>/mirror/</em><span>Refreshed daily</span></span>
       </a>
 
     </div>
@@ -54,9 +54,8 @@
 
       <a class="k" href="https://github.com/OCHA-DAP/ds-cerf-supplement">
         <h2>ds-cerf-supplement on GitHub<span class="chip chip-ext">External</span></h2>
-        <p>The pipeline: daily refresh of the CERF allocation and project mirrors
-           (<code>aa.cerf_*</code>), the CBPF mirrors (<code>aa.cbpf_*</code>, schema
-           <code>cbpf</code>), the storm and drought matchers, and the deploy of this site.
+        <p>The pipeline: the daily refresh of the CERF allocation and project mirrors and
+           of the CBPF mirrors, the storm and drought matchers, and the deploy of this site.
            The README documents every table and the API quirks the mirror absorbs.</p>
         <span class="foot"><em>github.com</em></span>
       </a>
@@ -66,13 +65,13 @@
 
   <div class="note">
     <p><strong>Access.</strong> Everything listed here is public — no sign-in, no
-       passphrase. The database tables themselves are on the team's dev Postgres
-       (schemas <code>aa</code> and <code>cbpf</code>).</p>
-    <p><strong>Adding a page?</strong> Create a directory under <code>site/</code> with an
-       <code>index.html</code> that starts with the back-to-home button, and add a card above.
-       Pages that need data from the database get an export step in
-       <a href="https://github.com/OCHA-DAP/ds-cerf-supplement/blob/main/.github/workflows/deploy-site.yml">deploy-site.yml</a>.</p>
+       passphrase. The data comes from the public CERF and CBPF feeds and is kept in
+       the team's database.</p>
   </div>
+  <!-- Adding a page: a directory under site/ with an index.html that starts with the
+       back-to-home button, plus a card above. A page that needs data from the database
+       gets an export step in the daily Databricks job (databricks.yml) and an entry in
+       src/site_blob.py, which the deploy reads from blob storage. -->
 
 </div>
 

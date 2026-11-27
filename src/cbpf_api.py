@@ -2,10 +2,9 @@
 
 Three public surfaces, no auth:
 
-* **OData entity sets** — ``/vo3/odata/<EntitySet>`` (28 sets; the ``$metadata``
-  document types every column) and the older ``/vo1/odata/<EntitySet>`` (50 sets,
-  still live, and the only public home of budget lines, logframes, financial reports,
-  contributions, milestones, scorecards, partner due diligence…). Some accept a
+* **OData entity sets** — ``/vo3/odata/<EntitySet>`` (the ``$metadata`` document
+  types every column) and the older ``/vo1/odata/<EntitySet>`` (50 sets catalogued,
+  of which only 9 still answer; ``src/cbpf_registry.py`` lists which). Some accept a
   ``poolfundAbbrv=<PFAbbrv>`` filter; the big per-project ones *require* it in
   practice (the unfiltered call times out).
 * **Stored queries** — ``/vo3/odata/GlobalGenericDataExtract?SPCode=<CODE>&…``. 127
@@ -18,10 +17,13 @@ Three public surfaces, no auth:
 Gotchas this module absorbs (see the KB page datasets/cbpf-odata.md):
 
 * A missing/invalid parameter is an HTTP 500 **HTML page**; a secured SPCode is an
-  HTTP 200 ``Error`` row. Both are raised as :class:`ApiError` here.
+  HTTP 200 ``Error`` row. Both are raised as :class:`ApiError` here. Gateway errors
+  (502/503/504) are HTML pages too, so an HTML 5xx is retried like any other
+  transient failure before it is raised.
 * Regional funds share one ``PFAbbrv`` across their child funds (``AP501`` = BGD,
   PAK, FJI, VUT, SLB): fetch per *distinct* abbrev, keep the row's own PooledFundId.
-* Some French-locale text is double-encoded UTF-8 (``approuvÃ©``) — repaired with
+* Some French-locale text arrives as ``approuvÃ©``: the CSV answers carry no
+  charset, so ``requests`` decodes their UTF-8 bytes as ISO-8859-1. Repaired with
   a Latin-1 round trip in :func:`fix_mojibake`.
 * Intermittent stalls / IncompleteRead on large pulls — retried with backoff.
 """
@@ -52,7 +54,14 @@ _session.headers["Accept"] = "application/json"
 
 
 class ApiError(RuntimeError):
-    """The API answered, but not with data (HTML 500 page, secured-SPCode Error row…)."""
+    """The API answered, but not with data (HTML 500 page, secured-SPCode Error row…).
+
+    ``status`` is the HTTP status when there was one (``None`` for a 200 ``Error``
+    row), so callers can tell a known 404 from anything else."""
+
+    def __init__(self, msg: str, status: int | None = None):
+        super().__init__(msg)
+        self.status = status
 
 
 # ----------------------------------------------------------------------------- http
@@ -61,16 +70,18 @@ def _get(url: str, params: dict | None = None, timeout: int = _TIMEOUT) -> reque
     for attempt in range(1, _ATTEMPTS + 1):
         try:
             resp = _session.get(url, params=params, timeout=timeout)
-            if resp.status_code >= 500:
-                # 500 with an HTML body = bad/missing parameter, not transient
-                body = resp.text[:200].lstrip()
-                if body.startswith("<"):
-                    raise ApiError(f"HTTP {resp.status_code} HTML error page for {resp.url}")
+            if resp.status_code >= 500 and resp.text[:200].lstrip().startswith("<"):
+                # An HTML 5xx page: a bad/missing parameter (500) or a gateway
+                # error (502/503/504). The registry only sends known-good calls, so
+                # either is retried; ApiError only once every attempt failed.
+                raise ApiError(f"HTTP {resp.status_code} HTML error page for {resp.url}",
+                               status=resp.status_code)
             resp.raise_for_status()
             return resp
-        except ApiError:
-            raise
-        except (requests.RequestException, ConnectionError) as e:  # incl. IncompleteRead
+        except (ApiError, requests.RequestException, ConnectionError) as e:  # incl. IncompleteRead
+            if isinstance(e, requests.HTTPError) and e.response is not None and e.response.status_code < 500:
+                raise ApiError(f"HTTP {e.response.status_code} for {e.response.url}",
+                               status=e.response.status_code) from e
             last = e
             wait = _BACKOFF * 2 ** (attempt - 1)
             print(f"  fetch attempt {attempt}/{_ATTEMPTS} failed ({type(e).__name__}: "

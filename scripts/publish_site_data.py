@@ -67,8 +67,13 @@ def dispatch() -> None:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("products", nargs="*", choices=sorted(SITE_FILES), help="which file(s) to publish (default: review)")
+    # validated by hand: argparse rejects an empty list with choices= before 3.12
+    ap.add_argument("products", nargs="*", help=f"which file(s) to publish: {', '.join(sorted(SITE_FILES))} "
+                                                 "(default: review)")
     args = ap.parse_args()
+    unknown = [x for x in args.products if x not in SITE_FILES]
+    if unknown:
+        ap.error(f"unknown product(s) {', '.join(unknown)}; choose from {', '.join(sorted(SITE_FILES))}")
     for product in args.products or ["review"]:
         upload(product)
     dispatch()

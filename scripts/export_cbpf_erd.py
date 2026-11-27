@@ -7,9 +7,14 @@ normalized tables in schema ``aa`` (``aa.cbpf_*``), so the page shows the whole
 CBPF mirror. Read-only; run by the Databricks job's refresh_cbpf_full task right
 after the mirror loads (publish_site_data.py mirror then parks the file on the dev
 blob for deploy-site.yml). If the DB is unreachable the
-registry-only structure is still written (row counts blank).
+registry-only structure is still written (row counts blank), unless --require-db
+is given (the job passes it), which exits 1 without writing so the publish step
+fails and the page keeps its last good meta.json.
 
-Run:  python scripts/export_cbpf_erd.py [--out site/mirror/meta.json]
+Row counts and "refreshed" times come from each table's last successful load in
+cbpf.mirror_run; a newer failed attempt is shown beside it (``failed_at``, ``failure``).
+
+Run:  python scripts/export_cbpf_erd.py [--out site/mirror/meta.json] [--require-db]
 """
 import argparse
 import json
@@ -97,7 +102,16 @@ def introspect(tables):
                 for r in c.execute(text("""
                     select distinct on (table_name) table_name, fetched_at, n_rows, n_requests, seconds,
                            key_unique, api_last_modified
-                    from cbpf.mirror_run order by table_name, fetched_at desc"""))}
+                    from cbpf.mirror_run where n_rows is not null
+                    order by table_name, fetched_at desc, run_id desc"""))}
+        # a failed attempt newer than the last good load (n_rows is NULL on failures)
+        for name, at, note in c.execute(text("""
+                select distinct on (table_name) table_name, fetched_at, note
+                from cbpf.mirror_run where n_rows is null
+                order by table_name, fetched_at desc, run_id desc""")):
+            good = runs.setdefault(name, {})
+            if not good.get("fetched_at") or at.isoformat() > good["fetched_at"]:
+                good.update(failed_at=at.isoformat(), failure=(note or "")[:300])
         for t in tables:
             t["columns"] = cols.get((t["schema"], t["name"]), [])
             if t.get("kind") == "view" and t["columns"]:
@@ -120,6 +134,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "..", "site", "mirror", "meta.json"))
     ap.add_argument("--no-db", action="store_true")
+    ap.add_argument("--require-db", action="store_true",
+                    help="exit 1 (writing nothing) if the DB can't be read")
     args = ap.parse_args()
     tables = registry_tables() + AA_TABLES
     db_ok = False
@@ -128,6 +144,9 @@ def main():
             introspect(tables)
             db_ok = True
         except Exception as e:  # noqa: BLE001
+            if args.require_db:
+                print(f"DB introspection failed ({e}); --require-db, so nothing written", file=sys.stderr)
+                sys.exit(1)
             print(f"DB introspection failed ({e}); writing registry-only meta", file=sys.stderr)
     api_lm = None
     try:

@@ -183,6 +183,7 @@ function renderTable(){
         `<div${(t.key||[]).includes(c) ? ' class="key"' : ""}>${esc(c)} <span style="opacity:.6">${esc(ty)}</span></div>`).join("")}</div></details>` : ""}
       ${(t.joins||[]).length ? `<div class="desc">joins: ${t.joins.map(j => `<span class="code">${esc(j[0])}</span>→<span class="code">${esc(j[1])}</span>`).join("; ")}</div>` : ""}
       ${t.fetched_at ? `<div class="desc">refreshed ${esc(t.fetched_at.replace("T"," ").slice(0,16))} UTC · ${t.requests} request${t.requests===1?"":"s"} · ${Math.round(t.seconds||0)}s</div>` : ""}
+      ${t.failed_at ? `<div class="desc"><span class="warn" title="${esc(t.failure||"")}">last attempt failed ${esc(t.failed_at.replace("T"," ").slice(0,16))} UTC; the rows shown are from the last good load</span></div>` : ""}
     </td></tr>`).join("");
   function sv(t){ if(sortKey==="rows") return t.rows ?? -1; if(sortKey==="ncols") return (t.columns||[]).length; if(sortKey==="key") return (t.key||[]).join(); return (t[sortKey] ?? "").toString(); }
 }

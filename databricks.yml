@@ -19,8 +19,8 @@
 #                   publish_site_data mirror              → cbpf.* (every public CBPF
 #                                                           API surface) + mirror/meta.json
 #
-# The matchers need only the allocation mirror, so the other mirrors run last
-# (run_if ALL_DONE): a flaky project or CBPF feed still fails the job, which
+# The matchers need only the allocation mirror, so the other mirrors run after
+# the site (run_if ALL_DONE): a flaky project or CBPF feed still fails the job, which
 # sends the failure email, but no longer skips the matchers or the site. refresh_projects goes last
 # within the task because its feed is the flakiest. The task runs with
 # --keep-going: the four scripts are independent, so one failing doesn't stop
@@ -227,12 +227,13 @@ resources:
               - "{{job.parameters.stage}}"
               - "--keep-going"
 
-        # The complete raw mirror of the public CBPF API (schema cbpf, ~74 tables,
-        # full-replace per table). Last, because one run takes hours (~1,000
-        # requests; the vo1 project narratives alone are ~50 min) and nothing in
-        # this job reads it. ALL_DONE: it runs whatever happened upstream.
-        # --keep-going: the ERD export and publish run even after a failed table,
-        # so the mirror page shows the current state, and the task still fails.
+        # The complete raw mirror of the public CBPF API (schema cbpf, 74 tables,
+        # full-replace per table; a table whose answer is incomplete keeps its rows).
+        # Last, because one run is the job's longest task (~570 requests; the vo1
+        # per-fund project sets are the slow part) and nothing in this job reads it.
+        # ALL_DONE: it runs whatever happened upstream. --keep-going: the ERD export
+        # and publish run even after a failed table, so the mirror page shows the
+        # current state, and the task still fails.
         - task_key: refresh_cbpf_full
           depends_on:
             - task_key: refresh_mirrors
@@ -245,7 +246,7 @@ resources:
             source: GIT
             parameters:
               - "scripts/refresh_cbpf_full.py --quiet"
-              - "scripts/export_cbpf_erd.py"
+              - "scripts/export_cbpf_erd.py --require-db"
               - "scripts/publish_site_data.py mirror"
               - "--stage"
               - "{{job.parameters.stage}}"
