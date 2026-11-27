@@ -4,7 +4,9 @@ Combines the registry (source, fan-out, group, declared keys, join-by-convention
 edges, descriptions) with live dev-DB introspection (columns + types, row counts,
 last refresh from cbpf.mirror_run) for schema ``cbpf`` AND the five AA-facing
 normalized tables in schema ``aa`` (``aa.cbpf_*``), so the page shows the whole
-CBPF mirror. Read-only; run by deploy-site.yml. If the DB is unreachable the
+CBPF mirror. Read-only; run by the Databricks job's refresh_cbpf_full task right
+after the mirror loads (publish_site_data.py mirror then parks the file on the dev
+blob for deploy-site.yml). If the DB is unreachable the
 registry-only structure is still written (row counts blank).
 
 Run:  python scripts/export_cbpf_erd.py [--out site/mirror/meta.json]

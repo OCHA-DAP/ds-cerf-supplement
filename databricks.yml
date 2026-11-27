@@ -2,7 +2,7 @@
 #
 # One job, "CERF Supplement Daily", 13:00 UTC: the whole chain that used to be
 # four GitHub Actions workflows linked by workflow_run (the GitHub runners lost
-# network access to the DB in 2026-09). Five chained tasks on one ephemeral
+# network access to the DB in 2026-09). Six chained tasks on one ephemeral
 # job cluster, each running the unchanged scripts through databricks/run_task.py:
 #
 #   refresh         refresh_mirror                                  → aa.cerf_allocation
@@ -10,11 +10,14 @@
 #                   run_claude prompts/match_storms.md → apply_claude_matches
 #   match_droughts  prepare_drought_input → run_claude prompts/match_droughts.md
 #                   → apply_drought_matches
-#   publish_site    export_site_data → publish_site_data (data.json → dev blob,
-#                   then dispatches .github/workflows/deploy-site.yml)
+#   publish_site    export_site_data → publish_site_data review (data.json → dev
+#                   blob, then dispatches .github/workflows/deploy-site.yml)
 #   refresh_mirrors refresh_cbpf, refresh_cbpf_projects, refresh_contributions,
 #                   refresh_projects                      → aa.cbpf_*, aa.*_contribution,
 #                                                           aa.cerf_project*
+#   refresh_cbpf_full refresh_cbpf_full → export_cbpf_erd →
+#                   publish_site_data mirror              → cbpf.* (every public CBPF
+#                                                           API surface) + mirror/meta.json
 #
 # The matchers need only the allocation mirror, so the other mirrors run last
 # (run_if ALL_DONE): a flaky project or CBPF feed still fails the job, which
@@ -91,7 +94,7 @@ resources:
         databricks: job
         type: annotation
         kb: cerf-supplement
-        output_schema: aa.cerf_allocation,aa.cerf_project,aa.cbpf_allocation,aa.cerf_contribution,aa.cbpf_contribution,aa.cerf_allocation_storm,aa.cerf_supplement
+        output_schema: aa.cerf_allocation,aa.cerf_project,aa.cbpf_allocation,aa.cerf_contribution,aa.cbpf_contribution,aa.cerf_allocation_storm,aa.cerf_supplement,cbpf.*
         output_blob: projects/ds-cerf-supplement/site
 
       permissions:
@@ -192,7 +195,7 @@ resources:
             source: GIT
             parameters:
               - "scripts/export_site_data.py"
-              - "scripts/publish_site_data.py"
+              - "scripts/publish_site_data.py review"
               - "--stage"
               - "{{job.parameters.stage}}"
               - "--env"
@@ -223,6 +226,34 @@ resources:
               - "--stage"
               - "{{job.parameters.stage}}"
               - "--keep-going"
+
+        # The complete raw mirror of the public CBPF API (schema cbpf, ~74 tables,
+        # full-replace per table). Last, because one run takes hours (~1,000
+        # requests; the vo1 project narratives alone are ~50 min) and nothing in
+        # this job reads it. ALL_DONE: it runs whatever happened upstream.
+        # --keep-going: the ERD export and publish run even after a failed table,
+        # so the mirror page shows the current state, and the task still fails.
+        - task_key: refresh_cbpf_full
+          depends_on:
+            - task_key: refresh_mirrors
+          run_if: ALL_DONE
+          job_cluster_key: main
+          libraries: *libs
+          timeout_seconds: 18000
+          spark_python_task:
+            python_file: databricks/run_task.py
+            source: GIT
+            parameters:
+              - "scripts/refresh_cbpf_full.py --quiet"
+              - "scripts/export_cbpf_erd.py"
+              - "scripts/publish_site_data.py mirror"
+              - "--stage"
+              - "{{job.parameters.stage}}"
+              - "--keep-going"
+              - "--env"
+              - "GITHUB_REPOSITORY=OCHA-DAP/ds-cerf-supplement"
+              - "--secret"
+              - "CERF_SUPPLEMENT_GH_TOKEN=GITHUB_TOKEN"
 
 targets:
   dev:
