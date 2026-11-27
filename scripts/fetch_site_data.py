@@ -38,7 +38,8 @@ def main():
         except Exception as e:  # noqa: BLE001
             if required:
                 raise
-            print(f"::warning::{product}: could not fetch {blob_name} ({type(e).__name__}: {e}); "
+            first_line = (str(e).strip().splitlines() or [""])[0][:200]
+            print(f"::warning::{product}: could not fetch {blob_name} ({type(e).__name__}: {first_line}); "
                   f"site/{rel} not deployed")
 
 
