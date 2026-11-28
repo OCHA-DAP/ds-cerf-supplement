@@ -236,6 +236,12 @@ _EDM_TO_SA = {
 }
 
 
+class AllBlank(sa.Text):
+    """Inferred type of a column with no non-blank value today: text for a new
+    column, but it says nothing about an existing one, whose stored type is kept."""
+    cache_ok = True
+
+
 def _is_code(s: str) -> bool:
     """An integer-looking string with a leading zero (``0101``, ``-007``)."""
     t = s[1:] if s.startswith("-") else s
@@ -246,7 +252,7 @@ def _infer_type(values) -> type:
     """SQLAlchemy type for a column from its non-null values (CSV = all strings)."""
     kinds = set()
     for v in values:
-        if v is None or v == "":
+        if v is None or (isinstance(v, str) and v.strip() == ""):
             continue
         if isinstance(v, bool):
             kinds.add("bool")
@@ -273,7 +279,7 @@ def _infer_type(values) -> type:
         if len(kinds) > 1 and kinds != {"int", "num"}:
             return sa.Text
     if not kinds:
-        return sa.Text
+        return AllBlank
     if kinds == {"json"}:
         return sa.JSON
     if kinds == {"bool"}:
@@ -412,6 +418,8 @@ def _reconcile(stored: str, inferred: type) -> tuple[type, str | None]:
     sc, ic = _PG_CAT.get(stored), _SA_CAT.get(inferred, "text")
     if sc is None:                     # a type this loader never creates: send text
         return sa.Text, None
+    if inferred is AllBlank:           # no values today: nothing to reconcile
+        return _PG_SA[stored], None
     if sc == ic or (sc == "num" and ic == "int"):
         return _PG_SA[stored], None
     if sc == "text":
