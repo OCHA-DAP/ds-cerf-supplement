@@ -16,7 +16,7 @@ ones, so a table is NOT replaced (its stored rows stay, the run exits 1) when:
 * it comes back with fewer than ``expected_min_rows`` rows, with more than
   ``max_shrink`` fewer rows than its last good load, or with a fan-out call (a fund,
   year or template) that returned rows last time and returns none now
-  (``allow_shrink`` overrides the last two; the job takes it as a parameter).
+  (``allow_shrink`` overrides these three; the job takes it as a parameter).
 
 Column drift upstream is absorbed: a new column is added; a column whose values no
 longer fit its stored type is widened (bigint → numeric, anything else → text; a
@@ -585,6 +585,8 @@ def load(conn, spec: TableSpec, rows: list[dict], fetched_at: datetime, n_reques
                   if sn in stored and all(_blank(r.get(a)) for r in rows)]
     candidates += [(sn, "missing from the answer") for sn in stored
                    if sn not in today and sn != "fetched_at"]
+    if not rows:  # an empty answer (loaded under allow_shrink) says nothing about single columns
+        candidates = []
     went_blank = []
     for sn, how in candidates:
         n = conn.execute(text(f'select count(*) from {SCHEMA}.{spec.name} where "{sn}" is not null')).scalar()
@@ -694,7 +696,8 @@ def refresh(engine, specs: list[TableSpec], funds: list[str] | None = None,
     """Fetch + full-replace each spec in its own transaction; one failure ≠ whole run.
 
     A failed table keeps its stored rows and gets a FAILED row in mirror_run.
-    ``allow_shrink``: table names (or True for all) the shrink guards skip.
+    ``allow_shrink``: table names (or True for all) the size guards skip (minimum rows,
+    shrink, per-call loss).
     ``views``: the registry's VIEWS, which a column type change may drop and rebuild."""
     view_sql = {v[0]: v[3] for v in (views or [])}
     results = []
@@ -730,16 +733,16 @@ def refresh(engine, specs: list[TableSpec], funds: list[str] | None = None,
         except Exception as e:  # noqa: BLE001
             fail("fetch", f"{type(e).__name__}: {e}")
             continue
-        if len(rows) < spec.expected_min_rows:
-            fail("check", f"{len(rows)} rows < expected minimum {spec.expected_min_rows}; stored rows kept",
-                 n_req, call_rows)
+        shrink_ok = allow_shrink is True or (isinstance(allow_shrink, set) and spec.name in allow_shrink)
+        if len(rows) < spec.expected_min_rows and not shrink_ok:
+            fail("check", f"{len(rows)} rows < expected minimum {spec.expected_min_rows}; stored rows kept. "
+                 + _OVERRIDE.format(t=spec.name), n_req, call_rows)
             continue
         if dry_run:
             cols = build_columns(spec, rows)
             print(f"  {len(rows)} rows, {len(cols)} cols, {n_req} requests, {time.time()-t0:.0f}s")
             results.append(dict(table=spec.name, rows=len(rows), cols=len(cols)))
             continue
-        shrink_ok = allow_shrink is True or (isinstance(allow_shrink, set) and spec.name in allow_shrink)
         try:
             # a pooled connection may have sat idle through a long fetch: start fresh
             engine.dispose()

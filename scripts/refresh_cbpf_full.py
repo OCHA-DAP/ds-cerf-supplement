@@ -43,8 +43,8 @@ def main():
     ap.add_argument("--group", help="only tables in this ERD group (fund|allocation|project|partner|people|reporting|finance|master|bdt)")
     ap.add_argument("--skip", help="comma-separated table names to skip")
     ap.add_argument("--funds", help="comma-separated PFAbbrv subset for per-fund tables (with --dry-run only)")
-    ap.add_argument("--allow-shrink", help="comma-separated tables (or 'all') whose load may have more than "
-                                           "the guard's share fewer rows than the last load")
+    ap.add_argument("--allow-shrink", help="comma-separated tables (or 'all') whose load may be much smaller than "
+                                           "the last good one, or empty")
     ap.add_argument("--dry-run", action="store_true", help="fetch + report; no DB writes")
     ap.add_argument("--list", action="store_true", help="print the registry and exit")
     ap.add_argument("--views", action="store_true", help="(re)create the derived views only")

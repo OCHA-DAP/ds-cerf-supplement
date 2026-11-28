@@ -236,9 +236,10 @@ causes, by what the task log says:
 
 - **`N of M calls failed`**: the API didn't answer some fund / year / template.
   Usually transient; the next day's run fixes it.
-- **`ShrinkError: … rows against … at the last load`** or **`call(s) that returned rows
-  at the last load return none now`**: the answer is much smaller than the last good
-  one, or a fund (or year, or template) that had rows has none. If the API really
+- **`ShrinkError: … rows against … at the last load`**, **`call(s) that returned rows
+  at the last load return none now`** or **`rows < expected minimum`**: the answer is
+  much smaller than the last good one, a fund (or year, or template) that had rows has
+  none, or the answer is empty. If the API really
   changed (a fund closed, a template retired), load the smaller answer once:
 
   ```bash
@@ -248,8 +249,9 @@ causes, by what the task log says:
 
   The next normal run compares with that load. A misspelt table name fails the
   task at once. One retired BDT template blocks all three template tables, so name
-  all three. The three pipeline tables (projects in approval) have no size limit and
-  may be empty, since an approval round can empty them.
+  all three. The three pipeline tables (projects in approval) have no limit on how
+  much they shrink, since approval rounds make them swing, but an empty answer is
+  refused like any other.
 - **`views this mirror doesn't own read the table`**: a column has to change type and
   a view outside the registry reads it. Drop or adjust that view, then rerun.
 
