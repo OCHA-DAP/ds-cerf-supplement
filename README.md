@@ -85,8 +85,9 @@ This repo is the home of **all** OneGMS mirrors, CBPF included. Two layers:
   and returns none fails the table the same way. If a drop is real, see
   [A table that keeps failing](#a-table-that-keeps-failing-refresh_cbpf_full). A column
   whose values stop fitting its type is widened (bigint → numeric, otherwise → text),
-  never narrowed or rounded; a column blank in every row keeps its type, and is
-  noted in `mirror_run` when it had values before.
+  never narrowed or rounded; a column blank in every row keeps its type. A column
+  with no values today (blank in every row, or missing from the answer) that had
+  values before is noted in `mirror_run`.
   The registry (`src/cbpf_registry.py`) is the single place that says what is
   mirrored, how it is fetched, and what joins to what; its tail lists what was
   probed and left out (secured stored queries, superseded versions, dead vo1 sets).
@@ -245,8 +246,10 @@ causes, by what the task log says:
     "only": ["refresh_cbpf_full"], "job_parameters": {"cbpf_allow_shrink": "<table>[,<table>…]"}}'
   ```
 
-  The next normal run compares with that load. The three pipeline tables
-  (projects in approval) have no size limit, since an approval round can empty them.
+  The next normal run compares with that load. A misspelt table name fails the
+  task at once. One retired BDT template blocks all three template tables, so name
+  all three. The three pipeline tables (projects in approval) have no size limit and
+  may be empty, since an approval round can empty them.
 - **`views this mirror doesn't own read the table`**: a column has to change type and
   a view outside the registry reads it. Drop or adjust that view, then rerun.
 

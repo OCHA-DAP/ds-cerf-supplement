@@ -77,7 +77,13 @@ def main():
     shrink_arg = (args.allow_shrink or os.getenv("CBPF_ALLOW_SHRINK") or "").strip()
     allow_shrink: set[str] | bool = False
     if shrink_arg:
-        allow_shrink = True if shrink_arg == "all" else {t.strip() for t in shrink_arg.split(",") if t.strip()}
+        if shrink_arg.lower() == "all":
+            allow_shrink = True
+        else:
+            allow_shrink = {t.strip() for t in shrink_arg.split(",") if t.strip()}
+            unknown = sorted(allow_shrink - {sp.name for sp in cbpf_registry.ALL})
+            if unknown:
+                ap.error(f"--allow-shrink / cbpf_allow_shrink names unknown table(s): {', '.join(unknown)}")
         print(f"shrink guards off for: {'all tables' if allow_shrink is True else ', '.join(sorted(allow_shrink))}")
 
     engine = None

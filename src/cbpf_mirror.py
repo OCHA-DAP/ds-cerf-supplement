@@ -401,8 +401,10 @@ create table if not exists {SCHEMA}.mirror_run (
     note         text
 );
 create index if not exists mirror_run_table_idx on {SCHEMA}.mirror_run (table_name, fetched_at desc);
-alter table {SCHEMA}.mirror_run add column if not exists call_rows jsonb;
 """
+# added in 2026-11; ALTER takes an exclusive lock even when the column exists, so
+# it runs only when information_schema says the column is missing
+_RUN_COLUMNS = {"call_rows": "jsonb"}
 
 
 # stored Postgres type → category, and the SQLAlchemy type a value is coerced to
@@ -439,8 +441,9 @@ def _reconcile(stored: str, inferred: type) -> tuple[type, str | None]:
     return sa.Text, "text"
 
 
-def _dependent_views(conn, table: str) -> list[tuple[str, str]]:
-    """(schema, view) of every view that reads cbpf.<table>."""
+def _dependent_views(conn, table: str, column: str) -> list[tuple[str, str]]:
+    """(schema, view) of every view that reads column ``column`` of cbpf.<table>
+    (the only views Postgres makes an ALTER COLUMN TYPE wait for)."""
     return [tuple(r) for r in conn.execute(text("""
         select distinct vn.nspname, v.relname
         from pg_depend d
@@ -449,9 +452,10 @@ def _dependent_views(conn, table: str) -> list[tuple[str, str]]:
         join pg_namespace vn on vn.oid = v.relnamespace
         join pg_class t on t.oid = d.refobjid
         join pg_namespace tn on tn.oid = t.relnamespace
+        join pg_attribute a on a.attrelid = t.oid and a.attnum = d.refobjsubid
         where d.classid = 'pg_rewrite'::regclass and d.refclassid = 'pg_class'::regclass
-          and tn.nspname = :s and t.relname = :t and v.oid <> t.oid
-        order by 1, 2"""), {"s": SCHEMA, "t": table})]
+          and tn.nspname = :s and t.relname = :t and a.attname = :c and v.oid <> t.oid
+        order by 1, 2"""), {"s": SCHEMA, "t": table, "c": column})]
 
 
 def _alter_type(conn, spec: TableSpec, column: str, target: str, views: dict[str, str],
@@ -459,7 +463,7 @@ def _alter_type(conn, spec: TableSpec, column: str, target: str, views: dict[str
     """ALTER COLUMN TYPE, first dropping the registry views that read the table
     (``views``: name → SQL; they are recreated later in the same transaction). A
     view this mirror does not own is never dropped: the table fails instead."""
-    deps = [d for d in _dependent_views(conn, spec.name) if d[1] not in dropped]
+    deps = [d for d in _dependent_views(conn, spec.name, column) if d[1] not in dropped]
     foreign = [f"{sc}.{v}" for sc, v in deps if sc != SCHEMA or v not in views]
     if foreign:
         raise RuntimeError(f"{spec.name}.{column} must change type to {target}, but views this "
@@ -571,16 +575,23 @@ def load(conn, spec: TableSpec, rows: list[dict], fetched_at: datetime, n_reques
     conn.execute(text(f"set local lock_timeout = '{_LOCK_TIMEOUT}'"))
     cols = build_columns(spec, rows)
     stored = _stored_columns(conn, spec.name)
-    # a column with values in the stored table and none today (checked before the
-    # truncate): loaded as today's blanks, but recorded
+    # A column with values in the stored table and none today (checked before the
+    # truncate): blank in every row of today's answer, or missing from it. Loaded as
+    # today's answer says, but recorded.
+    def _blank(v) -> bool:
+        return v is None or (isinstance(v, str) and v.strip() == "")
+    today = {sn for _a, sn, _t in cols}
+    candidates = [(sn, "blank in every row") for a, sn, _t in cols
+                  if sn in stored and all(_blank(r.get(a)) for r in rows)]
+    candidates += [(sn, "missing from the answer") for sn in stored
+                   if sn not in today and sn != "fetched_at"]
     went_blank = []
-    for _a, sn, t in cols:
-        if t is AllBlank and sn in stored:
-            n = conn.execute(text(f'select count(*) from {SCHEMA}.{spec.name} where "{sn}" is not null')).scalar()
-            if n:
-                went_blank.append(f"{sn} ({n:,} stored values)")
+    for sn, how in candidates:
+        n = conn.execute(text(f'select count(*) from {SCHEMA}.{spec.name} where "{sn}" is not null')).scalar()
+        if n:
+            went_blank.append(f"{sn} ({how}; {n:,} stored values)")
     if went_blank:
-        print(f"    WARNING {spec.name}: blank in every row today, had values before: {', '.join(went_blank)}")
+        print(f"    WARNING {spec.name}: no values today, had values before: {', '.join(went_blank)}")
     if stored:
         conn.execute(text(f"truncate {SCHEMA}.{spec.name}"))   # before any ALTER: nothing to rewrite
     views_dropped: list[str] = []
@@ -619,7 +630,7 @@ def load(conn, spec: TableSpec, rows: list[dict], fetched_at: datetime, n_reques
         f"{len(misses)} allowed miss(es): {', '.join(misses)}" if misses else None,
         ("schema: " + ", ".join(c for c in changes if not c.startswith("created"))) if
         any(not c.startswith("created") for c in changes) else None,
-        f"blank today, had values: {', '.join(went_blank)}" if went_blank else None,
+        f"no values today, had values: {', '.join(went_blank)}" if went_blank else None,
         f"views not yet recreated: {', '.join(not_rebuilt)}" if not_rebuilt else None,
     ])) or None
     _log_run(conn, spec, fetched_at, api_last_modified, n_rows=len(typed_rows), n_requests=n_requests,
@@ -694,8 +705,15 @@ def refresh(engine, specs: list[TableSpec], funds: list[str] | None = None,
         print(f"LastModified unavailable: {e}")
     if not dry_run:
         with engine.begin() as c:
+            c.execute(text(f"set local lock_timeout = '{_LOCK_TIMEOUT}'"))
             for stmt in [s for s in RUN_DDL.split(";\n") if s.strip()]:
                 c.execute(text(stmt))
+            have = {r[0] for r in c.execute(text(
+                "select column_name from information_schema.columns "
+                "where table_schema = :s and table_name = 'mirror_run'"), {"s": SCHEMA})}
+            for col, typ in _RUN_COLUMNS.items():
+                if col not in have:
+                    c.execute(text(f"alter table {SCHEMA}.mirror_run add column {col} {typ}"))
     for spec in specs:
         t0 = time.time()
         fetched_at = datetime.now(timezone.utc)
