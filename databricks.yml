@@ -121,6 +121,12 @@ resources:
       parameters:
         - name: stage
           default: ${var.stage}
+        # Tables (comma-separated, or "all") whose next load may be much smaller
+        # than the last good one; for a refresh_cbpf_full table that keeps failing
+        # on a drop that is real (README, "A table that keeps failing"). Empty by
+        # default: set it only on a one-off run.
+        - name: cbpf_allow_shrink
+          default: ""
 
       job_clusters:
         - job_cluster_key: main
@@ -240,7 +246,9 @@ resources:
           run_if: ALL_DONE
           job_cluster_key: main
           libraries: *libs
-          timeout_seconds: 18000
+          # measured 46 min on 2026-11-27; 2 h leaves room for retries without
+          # letting a hang hold the cluster for long
+          timeout_seconds: 7200
           spark_python_task:
             python_file: databricks/run_task.py
             source: GIT
@@ -253,6 +261,8 @@ resources:
               - "--keep-going"
               - "--env"
               - "GITHUB_REPOSITORY=OCHA-DAP/ds-cerf-supplement"
+              - "--env"
+              - "CBPF_ALLOW_SHRINK={{job.parameters.cbpf_allow_shrink}}"
               - "--secret"
               - "CERF_SUPPLEMENT_GH_TOKEN=GITHUB_TOKEN"
 

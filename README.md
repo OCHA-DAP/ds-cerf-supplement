@@ -81,10 +81,12 @@ This repo is the home of **all** OneGMS mirrors, CBPF included. Two layers:
   incomplete answer:** if any of its calls fails after retries (the only allowed miss
   is the three `GT_*` BDT templates, which 404 every day), or it comes back with more
   than 25 % fewer rows than its last load, it keeps its stored rows and the task
-  fails. If a drop is real, load it by hand with
-  `python scripts/refresh_cbpf_full.py --only <table> --allow-shrink <table>`. A column
+  fails. A fund, year or template that returned rows at the last load
+  and returns none fails the table the same way. If a drop is real, see
+  [A table that keeps failing](#a-table-that-keeps-failing-refresh_cbpf_full). A column
   whose values stop fitting its type is widened (bigint → numeric, otherwise → text),
-  never narrowed or rounded.
+  never narrowed or rounded; a column blank in every row keeps its type, and is
+  noted in `mirror_run` when it had values before.
   The registry (`src/cbpf_registry.py`) is the single place that says what is
   mirrored, how it is fetched, and what joins to what; its tail lists what was
   probed and left out (secured stored queries, superseded versions, dead vo1 sets).
@@ -223,6 +225,30 @@ databricks bundle validate -t prod -p DEFAULT
 databricks bundle deploy   -t prod -p DEFAULT      # job config changed (schedule, libs, tasks)
 databricks bundle run cerf_supplement_daily -t prod -p DEFAULT   # run the chain now
 ```
+
+#### A table that keeps failing (`refresh_cbpf_full`)
+
+A raw-mirror table is never replaced by an incomplete answer, so a failing table
+still holds its last complete load; the mirror page flags it, and
+`cbpf.mirror_run` has a row with `n_rows` NULL and the reason in `note`. Three
+causes, by what the task log says:
+
+- **`N of M calls failed`**: the API didn't answer some fund / year / template.
+  Usually transient; the next day's run fixes it.
+- **`ShrinkError: … rows against … at the last load`** or **`call(s) that returned rows
+  at the last load return none now`**: the answer is much smaller than the last good
+  one, or a fund (or year, or template) that had rows has none. If the API really
+  changed (a fund closed, a template retired), load the smaller answer once:
+
+  ```bash
+  databricks jobs run-now -p DEFAULT --json '{"job_id": 326008260177607,
+    "only": ["refresh_cbpf_full"], "job_parameters": {"cbpf_allow_shrink": "<table>[,<table>…]"}}'
+  ```
+
+  The next normal run compares with that load. The three pipeline tables
+  (projects in approval) have no size limit, since an approval round can empty them.
+- **`views this mirror doesn't own read the table`**: a column has to change type and
+  a view outside the registry reads it. Drop or adjust that view, then rerun.
 
 Code changes need no redeploy — the job pulls `main` at run time (`source: GIT`).
 A feature branch can be tested as a paused dev copy:

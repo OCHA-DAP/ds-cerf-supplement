@@ -13,14 +13,17 @@ ones, so a table is NOT replaced (its stored rows stay, the run exits 1) when:
 
 * any call of its fan-out fails, after retries — except the misses its spec allows
   (``allowed_miss``: the three GT_* BDT templates that 404 every day);
-* it comes back with fewer than ``expected_min_rows`` rows, or with more than
-  ``max_shrink`` fewer rows than its last load (``allow_shrink`` overrides that);
-* a value can't be stored in the column's type.
+* it comes back with fewer than ``expected_min_rows`` rows, with more than
+  ``max_shrink`` fewer rows than its last good load, or with a fan-out call (a fund,
+  year or template) that returned rows last time and returns none now
+  (``allow_shrink`` overrides the last two; the job takes it as a parameter).
 
 Column drift upstream is absorbed: a new column is added; a column whose values no
-longer fit its stored type is widened (bigint → numeric, anything else → text), with
-the ``cbpf.v_*`` views dropped first and recreated by the caller; a column missing
-from today's answer stays NULL.
+longer fit its stored type is widened (bigint → numeric, anything else → text; a
+column blank in every row today keeps its type), after dropping the registry views
+that read the table, which are recreated in the same transaction (a view this
+mirror doesn't own fails the table instead); a column missing from today's answer
+stays NULL, and a column blank today that had values is recorded.
 
 Every table carries ``fetched_at`` (when its fetch started) and each attempt appends
 a row to ``cbpf.mirror_run`` — a failed one with ``n_rows`` NULL and the reason in
@@ -142,8 +145,12 @@ def _label(fund: str | None, year: int | None, extra: dict | None) -> str:
 
 
 def fetch(spec: TableSpec, funds: list[str] | None = None,
-          verbose: bool = True) -> tuple[list[dict], int, int, list[str]]:
-    """All rows for a spec (fan-out applied). Returns (rows, n_requests, dropped, misses).
+          verbose: bool = True) -> tuple[list[dict], int, int, list[str], dict[str, int]]:
+    """All rows for a spec (fan-out applied).
+
+    Returns (rows, n_requests, dropped, misses, call_rows); ``call_rows`` maps each
+    answered call (fund / year / parameter) to its row count, so the load can tell
+    when a call that used to return rows returns none.
 
     Every call must answer. A call that fails after the client's retries fails the
     whole table (ApiError naming the calls; the caller keeps the stored rows), except
@@ -176,6 +183,7 @@ def fetch(spec: TableSpec, funds: list[str] | None = None,
     dropped = 0
     misses: list[str] = []
     failures: list[str] = []
+    call_rows: dict[str, int] = {}
     for i, (fund, year, extra) in enumerate(calls, 1):
         try:
             got = _call(spec, fund, year, extra)
@@ -189,6 +197,7 @@ def fetch(spec: TableSpec, funds: list[str] | None = None,
             if len(failures) >= _MAX_FAILED_CALLS:
                 break
             continue
+        call_rows[_label(fund, year, extra)] = len(got)
         if extra:
             # carry the fan-out value on every row (BDT group rows don't name their
             # group; a status row doesn't repeat its InstanceTypeId in every feed)
@@ -218,7 +227,7 @@ def fetch(spec: TableSpec, funds: list[str] | None = None,
         print(f"    {spec.name}: {len(misses)} allowed miss(es): {', '.join(misses)}")
     if dropped and verbose:
         print(f"    {spec.name}: dropped {dropped} rows repeated from an earlier call")
-    return rows, len(calls), dropped, misses
+    return rows, len(calls), dropped, misses, call_rows
 
 
 # -------------------------------------------------------------------------- typing
@@ -392,6 +401,7 @@ create table if not exists {SCHEMA}.mirror_run (
     note         text
 );
 create index if not exists mirror_run_table_idx on {SCHEMA}.mirror_run (table_name, fetched_at desc);
+alter table {SCHEMA}.mirror_run add column if not exists call_rows jsonb;
 """
 
 
@@ -429,32 +439,57 @@ def _reconcile(stored: str, inferred: type) -> tuple[type, str | None]:
     return sa.Text, "text"
 
 
-def _drop_views(conn) -> list[str]:
-    """Drop every view in schema cbpf (they are all registry views, recreated by the
-    caller's create_views): ALTER COLUMN TYPE fails on a column a view selects."""
-    names = [r[0] for r in conn.execute(text(
-        "select table_name from information_schema.views where table_schema = :s"), {"s": SCHEMA})]
-    for n in names:
-        conn.execute(text(f'drop view if exists {SCHEMA}."{n}"'))
-    if names:
-        print(f"    dropped views {', '.join(names)} (recreated at the end of the run)")
-    return names
+def _dependent_views(conn, table: str) -> list[tuple[str, str]]:
+    """(schema, view) of every view that reads cbpf.<table>."""
+    return [tuple(r) for r in conn.execute(text("""
+        select distinct vn.nspname, v.relname
+        from pg_depend d
+        join pg_rewrite r on r.oid = d.objid
+        join pg_class v on v.oid = r.ev_class and v.relkind = 'v'
+        join pg_namespace vn on vn.oid = v.relnamespace
+        join pg_class t on t.oid = d.refobjid
+        join pg_namespace tn on tn.oid = t.relnamespace
+        where d.classid = 'pg_rewrite'::regclass and d.refclassid = 'pg_class'::regclass
+          and tn.nspname = :s and t.relname = :t and v.oid <> t.oid
+        order by 1, 2"""), {"s": SCHEMA, "t": table})]
 
 
-def _ensure_table(conn, spec: TableSpec, cols) -> tuple[sa.Table, list[tuple[str, str, type]], list[str]]:
-    """Create the table, or bring the stored one in line with today's columns.
+def _alter_type(conn, spec: TableSpec, column: str, target: str, views: dict[str, str],
+                dropped: list[str]) -> None:
+    """ALTER COLUMN TYPE, first dropping the registry views that read the table
+    (``views``: name → SQL; they are recreated later in the same transaction). A
+    view this mirror does not own is never dropped: the table fails instead."""
+    deps = [d for d in _dependent_views(conn, spec.name) if d[1] not in dropped]
+    foreign = [f"{sc}.{v}" for sc, v in deps if sc != SCHEMA or v not in views]
+    if foreign:
+        raise RuntimeError(f"{spec.name}.{column} must change type to {target}, but views this "
+                           f"mirror doesn't own read the table: {', '.join(foreign)}. Stored rows kept; "
+                           "drop or change those views, then rerun")
+    for _sc, v in deps:
+        conn.execute(text(f'drop view if exists {SCHEMA}."{v}"'))
+        dropped.append(v)
+        print(f"    dropped view {v} (recreated after this table loads)")
+    conn.execute(text(f'alter table {SCHEMA}.{spec.name} alter column "{column}" '
+                      f'type {target} using "{column}"::{target}'))
 
-    Returns (table for the insert, [(api_name, snake_name, load_type)], changes).
-    New columns are added; a column whose values no longer fit its stored type is
-    widened (see _reconcile); columns missing from today's answer stay NULL."""
-    stored = {r[0]: r[1] for r in conn.execute(text(
+
+def _stored_columns(conn, table: str) -> dict[str, str]:
+    return {r[0]: r[1] for r in conn.execute(text(
         "select column_name, data_type from information_schema.columns "
-        "where table_schema = :s and table_name = :t"), {"s": SCHEMA, "t": spec.name})}
+        "where table_schema = :s and table_name = :t"), {"s": SCHEMA, "t": table})}
+
+
+def _ensure_table(conn, spec: TableSpec, cols, stored: dict[str, str], views: dict[str, str],
+                  dropped: list[str]) -> tuple[sa.Table, list[tuple[str, str, type]], list[str]]:
+    """Create the table, or bring the stored (already truncated) one in line with
+    today's columns. Returns (table for the insert, [(api_name, snake_name,
+    load_type)], changes). New columns are added; a column whose values no longer fit
+    its stored type is widened (see _reconcile); columns missing today stay NULL."""
     if not stored:
         tbl = _table(spec, cols)
         tbl.create(conn)
         return tbl, cols, [f"created ({len(cols)} columns)"]
-    out, changes, views_dropped = [], [], False
+    out, changes = [], []
     for api, sn, t in cols:
         if sn not in stored:
             ddl = sa.schema.CreateColumn(sa.Column(sn, t)).compile(conn.engine)
@@ -464,11 +499,7 @@ def _ensure_table(conn, spec: TableSpec, cols) -> tuple[sa.Table, list[tuple[str
             continue
         load_type, alter_to = _reconcile(stored[sn], t)
         if alter_to:
-            if not views_dropped:
-                _drop_views(conn)
-                views_dropped = True
-            conn.execute(text(f'alter table {SCHEMA}.{spec.name} alter column "{sn}" '
-                              f'type {alter_to} using "{sn}"::{alter_to}'))
+            _alter_type(conn, spec, sn, alter_to, views, dropped)
             changes.append(f"{sn} {stored[sn]}→{alter_to}")
         out.append((api, sn, load_type))
     for c in changes:
@@ -499,33 +530,68 @@ def _typed_rows(rows: list[dict], cols, fetched_at: datetime) -> tuple[list[dict
     return out, lost
 
 
-def _last_rows(conn, table: str) -> int | None:
-    return conn.execute(text(
-        f"select n_rows from {SCHEMA}.mirror_run where table_name = :t and n_rows is not null "
-        "order by fetched_at desc, run_id desc limit 1"), {"t": table}).scalar()
+def _last_good(conn, table: str) -> tuple[int | None, dict | None]:
+    """(n_rows, call_rows) of the table's last successful load."""
+    r = conn.execute(text(
+        f"select n_rows, call_rows from {SCHEMA}.mirror_run where table_name = :t and n_rows is not null "
+        "order by fetched_at desc, run_id desc limit 1"), {"t": table}).first()
+    return (r[0], r[1]) if r else (None, None)
+
+
+_OVERRIDE = ("If the drop is real, load it once with the job parameter cbpf_allow_shrink={t} "
+             "(see README, 'A table that keeps failing'), or locally "
+             "scripts/refresh_cbpf_full.py --only {t} --allow-shrink {t}")
 
 
 def load(conn, spec: TableSpec, rows: list[dict], fetched_at: datetime, n_requests: int,
          seconds: float, api_last_modified: str | None = None, dropped: int = 0,
-         misses: list[str] | None = None, allow_shrink: bool = False) -> dict:
-    """Full-replace one table inside the caller's transaction (all or nothing)."""
-    prev = _last_rows(conn, spec.name)
-    if (prev is not None and prev >= _SHRINK_MIN_ROWS and not allow_shrink
-            and len(rows) < (1 - spec.max_shrink) * prev):
-        raise ShrinkError(f"{len(rows):,} rows against {prev:,} at the last load (more than "
-                          f"{spec.max_shrink:.0%} fewer); stored rows kept. If the drop is real, "
-                          f"rerun with --allow-shrink {spec.name}")
+         misses: list[str] | None = None, allow_shrink: bool = False,
+         call_rows: dict[str, int] | None = None, views: dict[str, str] | None = None) -> dict:
+    """Full-replace one table inside the caller's transaction (all or nothing).
+
+    Refused (ShrinkError, stored rows kept) unless ``allow_shrink``: more than
+    ``max_shrink`` fewer rows than the last good load, or a fan-out call (a fund,
+    year or template) that returned rows last time and returns none now. ``views``:
+    the registry views (name → SQL) this may drop for a column type change; they are
+    recreated before the transaction commits."""
+    views = views or {}
+    prev_n, prev_calls = _last_good(conn, spec.name)
+    if not allow_shrink:
+        if (prev_n is not None and prev_n >= _SHRINK_MIN_ROWS
+                and len(rows) < (1 - spec.max_shrink) * prev_n):
+            raise ShrinkError(f"{len(rows):,} rows against {prev_n:,} at the last load (more than "
+                              f"{spec.max_shrink:.0%} fewer); stored rows kept. " + _OVERRIDE.format(t=spec.name))
+        if prev_calls and call_rows is not None and len(prev_calls) > 1:
+            gone = sorted(k for k, n in prev_calls.items() if n and not call_rows.get(k))
+            if gone:
+                raise ShrinkError(f"{len(gone)} call(s) that returned rows at the last load return none now "
+                                  f"(missing from the fan-out or empty): {', '.join(gone[:12])}"
+                                  + (" …" if len(gone) > 12 else "") + "; stored rows kept. "
+                                  + _OVERRIDE.format(t=spec.name))
     conn.execute(text(f"set local lock_timeout = '{_LOCK_TIMEOUT}'"))
     cols = build_columns(spec, rows)
-    tbl, cols, changes = _ensure_table(conn, spec, cols)
+    stored = _stored_columns(conn, spec.name)
+    # a column with values in the stored table and none today (checked before the
+    # truncate): loaded as today's blanks, but recorded
+    went_blank = []
+    for _a, sn, t in cols:
+        if t is AllBlank and sn in stored:
+            n = conn.execute(text(f'select count(*) from {SCHEMA}.{spec.name} where "{sn}" is not null')).scalar()
+            if n:
+                went_blank.append(f"{sn} ({n:,} stored values)")
+    if went_blank:
+        print(f"    WARNING {spec.name}: blank in every row today, had values before: {', '.join(went_blank)}")
+    if stored:
+        conn.execute(text(f"truncate {SCHEMA}.{spec.name}"))   # before any ALTER: nothing to rewrite
+    views_dropped: list[str] = []
+    tbl, cols, changes = _ensure_table(conn, spec, cols, stored, views, views_dropped)
     key = tuple(cbpf_api.snake(k) if k not in {s for _, s, _ in cols} else k for k in spec.key)
     typed_rows, lost = _typed_rows(rows, cols, fetched_at)
     if lost:
         # A value its column's type can't hold (an unparseable date, say) would be
         # stored as NULL. Widen those columns to text instead, so nothing is lost.
-        _drop_views(conn)
         for sn, n in sorted(lost.items()):
-            conn.execute(text(f'alter table {SCHEMA}.{spec.name} alter column "{sn}" type text using "{sn}"::text'))
+            _alter_type(conn, spec, sn, "text", views, views_dropped)
             changes.append(f"{sn}→text ({n} values didn't fit)")
             print(f"    {spec.name}: {changes[-1]}")
         cols = [(a, sn, sa.Text if sn in lost else t) for a, sn, t in cols]
@@ -536,64 +602,90 @@ def load(conn, spec: TableSpec, rows: list[dict], fetched_at: datetime, n_reques
     if key and typed_rows:
         keys = {tuple(r.get(k) for k in key) for r in typed_rows}
         key_unique = len(keys) == len(typed_rows)
-    conn.execute(text(f"truncate {SCHEMA}.{spec.name}"))
     for i in range(0, len(typed_rows), _CHUNK):
         conn.execute(tbl.insert(), typed_rows[i:i + _CHUNK])
+    not_rebuilt = []
+    for v in views_dropped:
+        try:
+            with conn.begin_nested():
+                conn.execute(text(f"create view {SCHEMA}.{v} as {views[v]}"))
+            print(f"    recreated view {v}")
+        except Exception as e:  # noqa: BLE001 — the end-of-run create_views retries it
+            not_rebuilt.append(v)
+            print(f"    could not recreate view {v} yet ({type(e).__name__}); retried at the end of the run")
     note = "; ".join(filter(None, [
         None if key_unique in (None, True) else "declared key not unique in feed",
         f"{dropped} rows repeated from an earlier call dropped" if dropped else None,
         f"{len(misses)} allowed miss(es): {', '.join(misses)}" if misses else None,
         ("schema: " + ", ".join(c for c in changes if not c.startswith("created"))) if
         any(not c.startswith("created") for c in changes) else None,
+        f"blank today, had values: {', '.join(went_blank)}" if went_blank else None,
+        f"views not yet recreated: {', '.join(not_rebuilt)}" if not_rebuilt else None,
     ])) or None
     _log_run(conn, spec, fetched_at, api_last_modified, n_rows=len(typed_rows), n_requests=n_requests,
-             seconds=seconds, key=key, key_unique=key_unique, n_columns=len(cols), note=note)
+             seconds=seconds, key=key, key_unique=key_unique, n_columns=len(cols), note=note,
+             call_rows=call_rows)
     return dict(rows=len(typed_rows), cols=len(cols), key_unique=key_unique, changes=changes)
 
 
 def _log_run(conn, spec: TableSpec, fetched_at: datetime, api_last_modified: str | None, *,
              n_rows: int | None, n_requests: int | None, seconds: float | None,
              key: tuple = (), key_unique: bool | None = None, n_columns: int | None = None,
-             note: str | None = None) -> None:
+             note: str | None = None, call_rows: dict[str, int] | None = None) -> None:
     conn.execute(text(f"""
         insert into {SCHEMA}.mirror_run (table_name, kind, source, fetched_at, api_last_modified,
-            n_rows, n_requests, seconds, key_columns, key_unique, n_columns, note)
-        values (:t, :k, :src, :fa, :lm, :n, :nr, :sec, :kc, :ku, :nc, :note)"""),
+            n_rows, n_requests, seconds, key_columns, key_unique, n_columns, note, call_rows)
+        values (:t, :k, :src, :fa, :lm, :n, :nr, :sec, :kc, :ku, :nc, :note, cast(:cr as jsonb))"""),
         dict(t=spec.name, k=spec.kind, src=f"{spec.version}:{spec.source}" if spec.kind == "es" else spec.source,
              fa=fetched_at, lm=api_last_modified, n=n_rows, nr=n_requests,
              sec=None if seconds is None else round(seconds, 1), kc=",".join(key) or None,
-             ku=key_unique, nc=n_columns, note=note))
+             ku=key_unique, nc=n_columns, note=note,
+             cr=None if call_rows is None else json.dumps(call_rows, sort_keys=True)))
 
 
 def _log_failure(engine, spec: TableSpec, fetched_at: datetime, api_last_modified: str | None,
-                 stage: str, error: str, n_requests: int | None, seconds: float) -> None:
+                 stage: str, error: str, n_requests: int | None, seconds: float,
+                 call_rows: dict[str, int] | None = None) -> None:
     """A failed table leaves a mirror_run row (n_rows NULL) beside its kept rows."""
     try:
+        engine.dispose()   # the pooled connection may have idled through a long fetch
         with engine.begin() as c:
             _log_run(c, spec, fetched_at, api_last_modified, n_rows=None, n_requests=n_requests,
-                     seconds=seconds, note=f"FAILED {stage}: {error[:900]}")
+                     seconds=seconds, note=f"FAILED {stage}: {error[:900]}", call_rows=call_rows)
     except Exception as e:  # noqa: BLE001
         print(f"  (could not log the failure to {SCHEMA}.mirror_run: {e})", file=sys.stderr)
 
 
-def create_views(engine, views) -> None:
-    """(name, group, desc, sql) → cbpf.<name>, dropped and recreated in one transaction
-    (so a view over a table whose columns changed type is rebuilt, never refused).
-    Derived cuts are views, never tables: every cbpf.* table is a verbatim API response."""
-    with engine.begin() as c:
-        for name, _group, _desc, sql in views:
-            c.execute(text(f"drop view if exists {SCHEMA}.{name}"))
-            c.execute(text(f"create view {SCHEMA}.{name} as {sql}"))
-    print(f"{len(views)} views refreshed: " + ", ".join(v[0] for v in views))
+def create_views(engine, views) -> list[str]:
+    """(name, group, desc, sql) → cbpf.<name>, each dropped and recreated in its own
+    transaction, so one failing view leaves the others in place. Returns the
+    "name: error" of each view that failed. Derived cuts are views, never tables:
+    every cbpf.* table is a verbatim API response."""
+    failed = []
+    for name, _group, _desc, sql in views:
+        try:
+            with engine.begin() as c:
+                c.execute(text(f"set local lock_timeout = '{_LOCK_TIMEOUT}'"))
+                c.execute(text(f"drop view if exists {SCHEMA}.{name}"))
+                c.execute(text(f"create view {SCHEMA}.{name} as {sql}"))
+        except Exception as e:  # noqa: BLE001
+            failed.append(f"{name}: {type(e).__name__}: {str(e).splitlines()[0][:200]}")
+    ok = [v[0] for v in views if not any(f.startswith(v[0] + ":") for f in failed)]
+    print(f"{len(ok)}/{len(views)} views refreshed: " + ", ".join(ok))
+    for f in failed:
+        print(f"  FAILED view {f}", file=sys.stderr)
+    return failed
 
 
 def refresh(engine, specs: list[TableSpec], funds: list[str] | None = None,
             dry_run: bool = False, verbose: bool = True,
-            allow_shrink: set[str] | bool = False) -> list[dict]:
+            allow_shrink: set[str] | bool = False, views=None) -> list[dict]:
     """Fetch + full-replace each spec in its own transaction; one failure ≠ whole run.
 
     A failed table keeps its stored rows and gets a FAILED row in mirror_run.
-    ``allow_shrink``: table names (or True for all) the shrink guard skips."""
+    ``allow_shrink``: table names (or True for all) the shrink guards skip.
+    ``views``: the registry's VIEWS, which a column type change may drop and rebuild."""
+    view_sql = {v[0]: v[3] for v in (views or [])}
     results = []
     lm = None
     try:
@@ -609,19 +701,20 @@ def refresh(engine, specs: list[TableSpec], funds: list[str] | None = None,
         fetched_at = datetime.now(timezone.utc)
         print(f"{spec.name} ← {spec.kind}:{spec.source}" + (f" [{spec.fanout}]" if spec.fanout else ""), flush=True)
 
-        def fail(stage: str, err: str, n_req: int | None = None, _spec=spec, _t0=t0, _fa=fetched_at):
+        def fail(stage: str, err: str, n_req: int | None = None, calls=None, _spec=spec, _t0=t0, _fa=fetched_at):
             print(f"  FAILED {stage}: {err[:500]}", file=sys.stderr, flush=True)
             results.append(dict(table=_spec.name, error=f"{stage}: {err}"))
             if not dry_run:
-                _log_failure(engine, _spec, _fa, lm, stage, err, n_req, time.time() - _t0)
+                _log_failure(engine, _spec, _fa, lm, stage, err, n_req, time.time() - _t0, calls)
 
         try:
-            rows, n_req, dropped, misses = fetch(spec, funds=funds, verbose=verbose)
+            rows, n_req, dropped, misses, call_rows = fetch(spec, funds=funds, verbose=verbose)
         except Exception as e:  # noqa: BLE001
             fail("fetch", f"{type(e).__name__}: {e}")
             continue
         if len(rows) < spec.expected_min_rows:
-            fail("check", f"{len(rows)} rows < expected minimum {spec.expected_min_rows}; stored rows kept", n_req)
+            fail("check", f"{len(rows)} rows < expected minimum {spec.expected_min_rows}; stored rows kept",
+                 n_req, call_rows)
             continue
         if dry_run:
             cols = build_columns(spec, rows)
@@ -633,9 +726,10 @@ def refresh(engine, specs: list[TableSpec], funds: list[str] | None = None,
             # a pooled connection may have sat idle through a long fetch: start fresh
             engine.dispose()
             with engine.begin() as c:
-                r = load(c, spec, rows, fetched_at, n_req, time.time() - t0, lm, dropped, misses, shrink_ok)
+                r = load(c, spec, rows, fetched_at, n_req, time.time() - t0, lm, dropped, misses,
+                         shrink_ok, call_rows, view_sql)
         except Exception as e:  # noqa: BLE001
-            fail("load", f"{type(e).__name__}: {e}", n_req)
+            fail("load", f"{type(e).__name__}: {e}", n_req, call_rows)
             continue
         print(f"  loaded {r['rows']} rows × {r['cols']} cols in {time.time()-t0:.0f}s"
               + ("" if r["key_unique"] in (None, True) else "  ⚠ declared key not unique"))

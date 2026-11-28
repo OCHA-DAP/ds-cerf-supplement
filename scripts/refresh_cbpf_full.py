@@ -55,8 +55,8 @@ def main():
 
     if args.views:
         import ocha_stratus as stratus
-        cbpf_mirror.create_views(stratus.get_engine(stage="dev", write=True), cbpf_registry.VIEWS)
-        return
+        failed = cbpf_mirror.create_views(stratus.get_engine(stage="dev", write=True), cbpf_registry.VIEWS)
+        sys.exit(1 if failed else 0)
 
     specs = cbpf_registry.ALL
     if args.list:
@@ -73,9 +73,12 @@ def main():
         skip = set(args.skip.split(","))
         specs = [s for s in specs if s.name not in skip]
     funds = args.funds.split(",") if args.funds else None
+    # --allow-shrink, or the Databricks job parameter cbpf_allow_shrink (passed as env)
+    shrink_arg = (args.allow_shrink or os.getenv("CBPF_ALLOW_SHRINK") or "").strip()
     allow_shrink: set[str] | bool = False
-    if args.allow_shrink:
-        allow_shrink = True if args.allow_shrink == "all" else set(args.allow_shrink.split(","))
+    if shrink_arg:
+        allow_shrink = True if shrink_arg == "all" else {t.strip() for t in shrink_arg.split(",") if t.strip()}
+        print(f"shrink guards off for: {'all tables' if allow_shrink is True else ', '.join(sorted(allow_shrink))}")
 
     engine = None
     if not args.dry_run:
@@ -84,16 +87,15 @@ def main():
 
     t0 = time.time()
     results = cbpf_mirror.refresh(engine, specs, funds=funds, dry_run=args.dry_run,
-                                  verbose=not args.quiet, allow_shrink=allow_shrink)
+                                  verbose=not args.quiet, allow_shrink=allow_shrink,
+                                  views=cbpf_registry.VIEWS)
     ok = [r for r in results if "error" not in r]
     bad = [r for r in results if "error" in r]
     if not args.dry_run:
         # derived cuts (views over the tables above) — rebuilt after every load,
         # because a column type change drops them
-        try:
-            cbpf_mirror.create_views(engine, cbpf_registry.VIEWS)
-        except Exception as e:  # noqa: BLE001
-            bad.append(dict(table="(views)", error=f"{type(e).__name__}: {e}"))
+        for f in cbpf_mirror.create_views(engine, cbpf_registry.VIEWS):
+            bad.append(dict(table="(view) " + f.split(":", 1)[0], error=f.split(":", 1)[1].strip()))
     print(f"\n{len(ok)}/{len(results)} tables {'fetched' if args.dry_run else 'loaded'} "
           f"({sum(r.get('rows', 0) for r in ok):,} rows) in {(time.time() - t0) / 60:.1f} min")
     for r in bad:

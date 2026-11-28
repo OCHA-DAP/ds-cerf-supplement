@@ -58,6 +58,7 @@ ENTITY_SETS = [
               joins=[("PooledFundId", "mst_pooled_fund.PFId")],
               desc="Fund × year × cluster × allocation source × org type: planned/actual people, cluster budget, project/partner/report counts."),
     TableSpec("pipeline_project_summary", "es", "PipelineProjectSummary", key=("ChfProjectCode",), group="project",
+              max_shrink=1.0,  # in-approval projects: an approval round can empty it
               joins=[("PooledFundId", "mst_pooled_fund.PFId")],
               desc="Projects still in approval (invisible to the approved feeds); allocation by title only, sub-IP cells ##-delimited."),
     TableSpec("narrative_report_logical_framework", "es", "NarrativeReportLogicalFramework", fanout=FANOUT_FUND, group="reporting",
@@ -197,9 +198,11 @@ VO1_SETS = [
               joins=[("ChfProjectCode", "pf_proj_summary_v4.ChfProjectCode"), ("PooledFundId", "mst_pooled_fund.PFId")],
               desc="Project × cluster × sub-cluster with % and cluster budget — the cluster budget split the vo3 feeds only carry ##-aggregated."),
     TableSpec("pipeline_project_summary_v1", "es", "PipelineProjectSummary", version="vo1", key=("ChfProjectCode",), group="project",
+              max_shrink=1.0,  # in-approval projects: an approval round can empty it
               joins=[("PooledFundId", "mst_pooled_fund.PFId")],
               desc="In-approval projects, vo1 shape (more rows than vo3's PipelineProjectSummary — different snapshot rules); direct/support costs, planned dates."),
     TableSpec("pipeline_project_cluster_v1", "es", "PipelineProjectCluster", version="vo1", group="project",
+              max_shrink=1.0,  # in-approval projects: an approval round can empty it
               joins=[("ChfProjectCode", "pipeline_project_summary_v1.ChfProjectCode")],
               desc="Cluster split of in-approval projects."),
     TableSpec("project_summary_with_location_v1", "es", "ProjectSummaryWithLocation", version="vo1", fanout=FANOUT_FUND, group="project",
